@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+  <meta name="theme-color" content="#04070e"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <meta name="apple-mobile-web-app-title" content="ORB Scanner"/>
+  <title>ORB Rebound Scanner</title>
+  <link rel="manifest" href="/manifest.json"/>
+  <link rel="apple-touch-icon" href="/icons/icon-192.png"/>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{background:#04070e;color:#90b0cc;font-family:'IBM Plex Sans',sans-serif;}
+    ::-webkit-scrollbar{width:4px;height:4px;background:#04070e;}
+    ::-webkit-scrollbar-thumb{background:#111d2e;border-radius:2px;}
+    @keyframes fadein{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.25}}
+    button:hover{opacity:0.82;}
+    input::placeholder{color:#2c4460;}
+    #root{min-height:100vh;}
+  </style>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=Orbitron:wght@700;900&display=swap" rel="stylesheet"/>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+
+// ── Constants ──────────────────────────────────────────────────────────
+const NDX_BASE = [
+  "AAPL","MSFT","NVDA","AMZN","META","TSLA","GOOGL","AVGO","COST","AMD",
+  "ADBE","QCOM","CSCO","INTU","AMAT","AMGN","ISRG","BKNG","PANW","LRCX",
+  "SNPS","CDNS","ADI","KLAC","MRVL","FTNT","ABNB","CRWD","ORLY","DXCM"
+];
+const DEFAULT_WL = ["ONDS","SNDK","NBIS","SMCI","CRWV","RBLX","NFLX","INTC"];
+const REFRESH_MS = 30000;
+const WINDOWS = [5, 15, 30];
+
+const C = {
+  bg:"#04070e", panel:"#080c18", panel2:"#0c1120", border:"#111d2e", border2:"#1a2840",
+  accent:"#00c8f0", green:"#00e887", red:"#f04060", gold:"#f0c040",
+  text:"#90b0cc", dim:"#2c4460", white:"#ddeeff",
+};
+
+// ── Storage ────────────────────────────────────────────────────────────
+const store = {
+  get:(k)=>{ try{return JSON.parse(localStorage.getItem(k));}catch{return null;} },
+  set:(k,v)=>{ try{localStorage.setItem(k,JSON.stringify(v));}catch{} }
+};
+
+// ── Audio ──────────────────────────────────────────────────────────────
+function beep(type) {
+  try {
+    const ctx=new(window.AudioContext||window.webkitAudioContext)();
+    const o=ctx.createOscillator(),g=ctx.createGain();
+    o.connect(g);g.connect(ctx.destination);
+    o.frequency.value=type==="LONG"?900:type==="SHORT"?320:620;
+    o.type=type==="LONG"?"sine":type==="SHORT"?"sawtooth":"triangle";
+    g.gain.setValueAtTime(0.1,ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.5);
+    o.start();o.stop(ctx.currentTime+0.5);
+  }catch(e){}
+}
+
+// ── Notifications ──────────────────────────────────────────────────────
+function pushNotify(title,body){
+  if(Notification.permission==="granted")try{new Notification(title,{body});}catch(e){}
+}
+async function requestNotify(){
+  if(Notification.permission==="default")await Notification.requestPermission();
+  return Notification.permission==="granted";
+}
+
+// ── RNG ────────────────────────────────────────────────────────────────
+function rng(s,a,b){const x=Math.sin(s*7919+a*3571+b*131)*99991;return x-Math.floor(x);}
+
+// ── Signal Logic ───────────────────────────────────────────────────────
+function computeSignal(cur,open,hi,lo,win){
+  const sp=win===5?0.005:win===15?0.009:0.015;
+  const oH=open*(1+sp), oL=open*(1-sp);
+  const thr=win===5?0.005:win===15?0.008:0.012;
+  const dH=(cur-oH)/oH, dL=(cur-oL)/oL;
+  const bU=hi>oH, bD=lo<oL;
+  let signal="NONE",signalType=null;
+  if(bU&&dH<0&&dH>-thr){signal="RETEST ORB HIGH → LONG";signalType="LONG";}
+  else if(bD&&dL>0&&dL<thr){signal="RETEST ORB LOW → SHORT";signalType="SHORT";}
+  else if(bU&&dH<0&&dH>-thr*3.5){signal="APPROACHING ORB HIGH";signalType="WATCH";}
+  else if(bD&&dL>0&&dL<thr*3.5){signal="APPROACHING ORB LOW";signalType="WATCH";}
+  return{signal,signalType,oH,oL,thr,dH,dL};
+}
+
+function compStr(st,dist,thr,vol){
+  if(!st||st==="NONE"||st==="WATCH")return null;
+  const sc=(1-Math.abs(dist)/thr)*0.65+Math.min(vol/15e6,1)*0.35;
+  return sc>0.72?"STRONG":sc>0.42?"MEDIUM":"WEAK";
+}
+
+function compRR(st,price,oH,oL){
+  if(!st||st==="NONE"||st==="WATCH")return null;
+  const range=oH-oL;
+  const stop=st==="LONG"?oL:oH, target=st==="LONG"?oH+range:oL-range;
+  const risk=Math.abs(price-stop),reward=Math.abs(target-price);
+  if(!risk)return null;
+  return{entry:price.toFixed(2),stop:stop.toFixed(2),target:target.toFixed(2),ratio:(reward/risk).toFixed(1)};
+}
+
+function buildRec(sym,price,open,hi,lo,vol,chg,win,wl){
+  const{signal,signalType,oH,oL,thr,dH,dL}=computeSignal(price,open,hi,lo,win);
+  const dist=signalType==="LONG"?Math.abs(dH):Math.abs(dL);
+  return{symbol:sym,current:price.toFixed(2),orbHigh:oH.toFixed(2),orbLow:oL.toFixed(2),
+    chg:chg.toFixed(2),signal,signalType,vol,
+    strength:compStr(signalType,dist,thr,vol),
+    rr:compRR(signalType,price,oH,oL),
+    isWL:wl.includes(sym),open:open.toFixed(2),dayHigh:hi.toFixed(2),dayLow:lo.toFixed(2)};
+}
+
+function genDemo(sym,win,slot,wl){
+  const s=sym.split("").reduce((a,c)=>a+c.charCodeAt(0)*31,win*17);
+  const base=12+(s%380);
+  const sp=win===5?0.009:win===15?0.016:0.026;
+  const open=base*(0.994+rng(s,1,slot)*0.008);
+  const oL=open*(1-sp*0.5),oH=open*(1+sp*0.5),range=oH-oL;
+  const bU=rng(s,3,slot)>0.36,bD=rng(s,4,slot)>0.36;
+  const pl=rng(s,5,slot);
+  let price=bU?oH-range*pl*0.06+(rng(s,6,slot)-0.5)*range*0.03
+    :bD?oL+range*pl*0.06-(rng(s,7,slot)-0.5)*range*0.03
+    :oL+range*(0.15+pl*0.7);
+  price=Math.max(oL*0.97,Math.min(oH*1.03,price));
+  return buildRec(sym,price,open,
+    oH+(bU?range*(0.3+rng(s,8,slot)*0.5):0),
+    oL-(bD?range*(0.3+rng(s,9,slot)*0.5):0),
+    Math.floor(4e5+rng(s,11,slot)*65e6),
+    (rng(s,10,slot)-0.46)*5.5,win,wl);
+}
+
+// Try snapshot first (paid), fall back to prev-day aggs (free)
+async function fetchPolygon(tickers, apiKey) {
+  // Try batch snapshot (Starter plan+)
+  try {
+    const url = `https://api.polygon.io/v2/snapshot/locale/us/markets/stocks/tickers?tickers=${tickers.slice(0,50).join(",")}&apiKey=${apiKey}`;
+    const res = await fetch(url);
+    const data = await res.json();
+    if (data.status === "ERROR") throw new Error(data.error || "snapshot failed");
+    if (data.tickers && data.tickers.length > 0) return { source: "snapshot", tickers: data.tickers };
+    throw new Error("empty snapshot");
+  } catch(e) {
+    // Fall back to prev-day aggregates (free tier)
+    const results = await Promise.allSettled(
+      tickers.slice(0, 30).map(async sym => {
+        const url = `https://api.polygon.io/v2/aggs/ticker/${sym}/prev?adjusted=true&apiKey=${apiKey}`;
+        const res = await fetch(url);
+        const data = await res.json();
+        if (!data.results?.[0]) throw new Error("no data");
+        return { ticker: sym, prev: data.results[0] };
+      })
+    );
+    const good = results.filter(r => r.status === "fulfilled").map(r => r.value);
+    if (good.length === 0) throw new Error("No data returned — check API key and plan at polygon.io");
+    return { source: "prev", tickers: good };
+  }
+}
+
+function polyToRec(t, win, wl) {
+  let price, open, hi, lo, vol, chg;
+  if (t.prev) {
+    // prev-day aggregate
+    price = t.prev.c || 0;
+    open  = t.prev.o || price;
+    hi    = t.prev.h || price;
+    lo    = t.prev.l || price;
+    vol   = t.prev.v || 0;
+    chg   = open > 0 ? ((price - open) / open) * 100 : 0;
+  } else {
+    // snapshot
+    price = t.lastTrade?.p || t.day?.c || t.prevDay?.c || 0;
+    open  = t.day?.o || t.prevDay?.o || price;
+    hi    = t.day?.h || t.prevDay?.h || price;
+    lo    = t.day?.l || t.prevDay?.l || price;
+    vol   = t.day?.v || t.prevDay?.v || 0;
+    chg   = t.todaysChangePerc || 0;
+  }
+  return buildRec(t.ticker, price, open, hi, lo, vol, chg, win, wl);
+}
+
+// ── Sparkline ──────────────────────────────────────────────────────────
+function Spark({d,W=80,H=26}){
+  const s=d.symbol.split("").reduce((a,c)=>a+c.charCodeAt(0)*31,0);
+  const oH=parseFloat(d.orbHigh),oL=parseFloat(d.orbLow),cur=parseFloat(d.current);
+  const pts=[];let p=(oH+oL)/2;
+  for(let i=0;i<38;i++){
+    p+=(rng(s,i*3,42)-0.49)*(oH-oL)*0.18;
+    p=Math.max(oL*0.985,Math.min(oH*1.015,p));
+    pts.push(p);
+  }
+  pts.push(cur);
+  const mn=Math.min(...pts)*0.999,mx=Math.max(...pts)*1.001;
+  const tx=i=>(i/(pts.length-1))*W;
+  const ty=v=>H-((v-mn)/(mx-mn))*H;
+  const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.dim;
+  const path=pts.map((v,i)=>`${i===0?"M":"L"}${tx(i).toFixed(1)},${ty(v).toFixed(1)}`).join(" ");
+  return(
+    <svg width={W} height={H} style={{display:"block",overflow:"visible"}}>
+      <line x1={0} y1={ty(oH).toFixed(1)} x2={W} y2={ty(oH).toFixed(1)} stroke={C.red} strokeWidth={0.6} strokeDasharray="3,2" opacity={0.5}/>
+      <line x1={0} y1={ty(oL).toFixed(1)} x2={W} y2={ty(oL).toFixed(1)} stroke={C.green} strokeWidth={0.6} strokeDasharray="3,2" opacity={0.5}/>
+      <path d={path} fill="none" stroke={col} strokeWidth={1.5} strokeLinejoin="round"/>
+      <circle cx={tx(pts.length-1).toFixed(1)} cy={ty(cur).toFixed(1)} r={2.5} fill={col}/>
+    </svg>
+  );
+}
+
+// ── UI Atoms ───────────────────────────────────────────────────────────
+function Badge({type,label}){
+  const col=type==="LONG"?C.green:type==="SHORT"?C.red:type==="WATCH"?C.gold:C.dim;
+  return <span style={{fontSize:8,fontWeight:700,letterSpacing:"0.05em",padding:"2px 7px",
+    borderRadius:3,border:`1px solid ${col}`,background:`${col}12`,color:col,whiteSpace:"nowrap"}}>{label}</span>;
+}
+
+function StrBar({s}){
+  if(!s)return <span style={{color:C.dim,fontSize:9}}>—</span>;
+  const n=s==="STRONG"?3:s==="MEDIUM"?2:1;
+  const col=s==="STRONG"?C.green:s==="MEDIUM"?C.gold:C.dim;
+  return(
+    <div style={{display:"flex",alignItems:"flex-end",gap:2}}>
+      {[1,2,3].map(i=><div key={i} style={{width:4,height:i===1?6:i===2?9:13,
+        borderRadius:1,background:i<=n?col:C.border,opacity:i<=n?1:0.2}}/>)}
+      <span style={{fontFamily:"monospace",fontSize:8,color:col,marginLeft:2,fontWeight:700}}>
+        {s==="STRONG"?"S":s==="MEDIUM"?"M":"W"}
+      </span>
+    </div>
+  );
+}
+
+function Ring({s,total}){
+  const r=12,c=2*Math.PI*r;
+  return(
+    <svg width={28} height={28}>
+      <circle cx={14} cy={14} r={r} fill="none" stroke={C.border} strokeWidth={2}/>
+      <circle cx={14} cy={14} r={r} fill="none" stroke={C.accent} strokeWidth={2}
+        strokeDasharray={`${c}`} strokeDashoffset={`${c*(1-s/total)}`}
+        strokeLinecap="round" transform="rotate(-90 14 14)"
+        style={{transition:"stroke-dashoffset 0.9s linear"}}/>
+      <text x={14} y={18} textAnchor="middle" fill={C.accent}
+        style={{fontFamily:"monospace",fontSize:7,fontWeight:700}}>{s}s</text>
+    </svg>
+  );
+}
+
+function RRTag({rr}){
+  if(!rr)return <span style={{color:C.dim,fontSize:9}}>—</span>;
+  const v=parseFloat(rr.ratio);
+  const col=v>=2?C.green:v>=1?C.gold:C.red;
+  return <span style={{fontFamily:"monospace",fontSize:9,color:col,fontWeight:700}}>1:{rr.ratio}</span>;
+}
+
+// ── Chart Modal ────────────────────────────────────────────────────────
+function Modal({d,onClose,onLog}){
+  if(!d)return null;
+  const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.accent;
+  const chg=parseFloat(d.chg);
+  const W=480,H=170,pad={l:50,r:48,t:14,b:24};
+  const cW=W-pad.l-pad.r,cH=H-pad.t-pad.b;
+  const s=d.symbol.split("").reduce((a,c)=>a+c.charCodeAt(0)*31,0);
+  const oH=parseFloat(d.orbHigh),oL=parseFloat(d.orbLow),cur=parseFloat(d.current);
+  const pts=[];let p=(oH+oL)/2;
+  for(let i=0;i<58;i++){p+=(rng(s,i*3,42)-0.49)*(oH-oL)*0.18;p=Math.max(oL*0.985,Math.min(oH*1.015,p));pts.push(p);}
+  pts.push(cur);
+  const mn=Math.min(...pts,oL*0.982),mx=Math.max(...pts,oH*1.018);
+  const tx=i=>pad.l+(i/(pts.length-1))*cW;
+  const ty=v=>pad.t+cH-((v-mn)/(mx-mn))*cH;
+  const line=pts.map((v,i)=>`${i===0?"M":"L"}${tx(i).toFixed(1)},${ty(v).toFixed(1)}`).join(" ");
+  const area=line+` L${tx(pts.length-1).toFixed(1)},${(pad.t+cH).toFixed(1)} L${tx(0).toFixed(1)},${(pad.t+cH).toFixed(1)} Z`;
+  return(
+    <div onClick={onClose} style={{position:"fixed",inset:0,zIndex:999,background:"rgba(0,0,0,0.88)",
+      display:"flex",alignItems:"center",justifyContent:"center",backdropFilter:"blur(5px)",padding:16}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:C.panel,border:`1px solid ${C.border2}`,
+        borderRadius:10,width:W+64,maxWidth:"100%",boxShadow:`0 0 60px ${col}22`,overflow:"hidden"}}>
+        <div style={{padding:"12px 16px",borderBottom:`1px solid ${C.border}`,
+          background:`linear-gradient(90deg,${col}10 0%,transparent 70%)`,
+          display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:8}}>
+          <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+            <span style={{fontFamily:"'Orbitron',monospace",fontSize:18,fontWeight:900,color:C.white}}>{d.symbol}</span>
+            <span style={{fontFamily:"monospace",fontSize:14,color:C.white,fontWeight:700}}>${d.current}</span>
+            <span style={{fontFamily:"monospace",fontSize:11,color:chg>=0?C.green:C.red}}>{chg>=0?"+":""}{d.chg}%</span>
+            {d.signalType&&d.signalType!=="NONE"&&<Badge type={d.signalType} label={d.signal}/>}
+          </div>
+          <div style={{display:"flex",gap:8}}>
+            {(d.signalType==="LONG"||d.signalType==="SHORT")&&(
+              <button onClick={()=>onLog(d)} style={{fontFamily:"monospace",fontSize:9,fontWeight:700,
+                padding:"4px 10px",borderRadius:3,border:`1px solid ${col}`,background:`${col}18`,color:col,cursor:"pointer"}}>
+                + LOG
+              </button>
+            )}
+            <button onClick={onClose} style={{background:"transparent",border:`1px solid ${C.border}`,
+              color:C.dim,cursor:"pointer",borderRadius:3,padding:"3px 10px",fontFamily:"monospace",fontSize:10}}>✕</button>
+          </div>
+        </div>
+        <div style={{padding:"12px 16px 4px"}}>
+          <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{display:"block"}}>
+            <defs>
+              <linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={col} stopOpacity={0.22}/>
+                <stop offset="100%" stopColor={col} stopOpacity={0}/>
+              </linearGradient>
+            </defs>
+            {[0,1,2,3].map(i=>{const v=mn+(mx-mn)*(i/3);return(
+              <g key={i}>
+                <line x1={pad.l} y1={ty(v).toFixed(1)} x2={W-pad.r} y2={ty(v).toFixed(1)} stroke={C.border} strokeWidth={0.5}/>
+                <text x={pad.l-4} y={(ty(v)+3).toFixed(1)} textAnchor="end" fill={C.dim}
+                  style={{fontFamily:"monospace",fontSize:7}}>${v.toFixed(2)}</text>
+              </g>
+            );})}
+            {[0,15,30,45,58].map(xi=>(
+              <text key={xi} x={tx(xi).toFixed(1)} y={H-5} textAnchor="middle" fill={C.dim}
+                style={{fontFamily:"monospace",fontSize:7}}>{xi===0?"open":xi===58?"now":`+${xi}m`}</text>
+            ))}
+            <line x1={pad.l} y1={ty(oL).toFixed(1)} x2={W-pad.r} y2={ty(oL).toFixed(1)} stroke={C.green} strokeWidth={1.2} strokeDasharray="5,3" opacity={0.8}/>
+            <text x={W-pad.r+3} y={(ty(oL)+3).toFixed(1)} fill={C.green} style={{fontFamily:"monospace",fontSize:7,fontWeight:700}}>ORB L</text>
+            <line x1={pad.l} y1={ty(oH).toFixed(1)} x2={W-pad.r} y2={ty(oH).toFixed(1)} stroke={C.red} strokeWidth={1.2} strokeDasharray="5,3" opacity={0.8}/>
+            <text x={W-pad.r+3} y={(ty(oH)+3).toFixed(1)} fill={C.red} style={{fontFamily:"monospace",fontSize:7,fontWeight:700}}>ORB H</text>
+            <path d={area} fill="url(#ag)"/>
+            <path d={line} fill="none" stroke={col} strokeWidth={2} strokeLinejoin="round"/>
+            <circle cx={tx(pts.length-1).toFixed(1)} cy={ty(cur).toFixed(1)} r={4} fill={col}
+              style={{filter:`drop-shadow(0 0 5px ${col})`}}/>
+          </svg>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",
+          borderTop:`1px solid ${C.border}`,padding:"10px 16px 6px",gap:10}}>
+          {[{l:"ORB LOW",v:`$${d.orbLow}`,c:C.green},{l:"ORB HIGH",v:`$${d.orbHigh}`,c:C.red},
+            {l:"DAY HIGH",v:`$${d.dayHigh}`,c:C.text},{l:"DAY LOW",v:`$${d.dayLow}`,c:C.text}
+          ].map((x,i)=>(
+            <div key={i}>
+              <div style={{fontSize:8,color:C.dim,letterSpacing:"0.1em",marginBottom:2}}>{x.l}</div>
+              <div style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:x.c}}>{x.v}</div>
+            </div>
+          ))}
+        </div>
+        {d.rr&&(
+          <div style={{margin:"0 16px 14px",padding:"10px 14px",background:C.panel2,
+            border:`1px solid ${C.border}`,borderRadius:6,
+            display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8}}>
+            {[{l:"ENTRY",v:`$${d.rr.entry}`,c:C.white},{l:"STOP",v:`$${d.rr.stop}`,c:C.red},
+              {l:"TARGET",v:`$${d.rr.target}`,c:C.green},
+              {l:"R:R",v:`1:${d.rr.ratio}`,c:parseFloat(d.rr.ratio)>=2?C.green:parseFloat(d.rr.ratio)>=1?C.gold:C.red}
+            ].map((x,i)=>(
+              <div key={i}>
+                <div style={{fontSize:8,color:C.dim,letterSpacing:"0.1em",marginBottom:2}}>{x.l}</div>
+                <div style={{fontFamily:"monospace",fontSize:i===3?16:13,fontWeight:700,color:x.c}}>{x.v}</div>
+              </div>
+            ))}
+          </div>
+        )}
+        <div style={{padding:"0 16px 10px",fontSize:9,color:C.dim}}>Tap outside to close</div>
+      </div>
+    </div>
+  );
+}
+
+// ── Multi-TF Row ───────────────────────────────────────────────────────
+function MultiTFRow({symbol,allData,onClick}){
+  return(
+    <div style={{display:"grid",gridTemplateColumns:"70px repeat(3,1fr)",borderBottom:`1px solid ${C.border}`,alignItems:"stretch"}}>
+      <div style={{padding:"10px 14px",display:"flex",alignItems:"center",
+        fontFamily:"monospace",fontWeight:700,fontSize:12,color:C.white,
+        borderRight:`1px solid ${C.border}`}}>{symbol}</div>
+      {WINDOWS.map(w=>{
+        const d=allData[w]?.find(x=>x.symbol===symbol);
+        if(!d)return <div key={w} style={{padding:10,borderRight:`1px solid ${C.border}`,color:C.dim,fontSize:9}}>—</div>;
+        const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.dim;
+        const chg=parseFloat(d.chg);
+        return(
+          <div key={w} onClick={()=>onClick(d)} style={{padding:"8px 12px",borderRight:`1px solid ${C.border}`,
+            cursor:"pointer",background:d.signalType&&d.signalType!=="NONE"?`${col}08`:"transparent"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+              <span style={{fontFamily:"monospace",fontSize:10,color:C.white,fontWeight:600}}>${d.current}</span>
+              <span style={{fontFamily:"monospace",fontSize:9,color:chg>=0?C.green:C.red}}>{chg>=0?"+":""}{d.chg}%</span>
+            </div>
+            {d.signalType&&d.signalType!=="NONE"?<Badge type={d.signalType} label={d.signal}/>
+              :<span style={{color:C.dim,fontSize:9}}>no signal</span>}
+            {d.rr&&<div style={{fontFamily:"monospace",fontSize:8,marginTop:3,
+              color:parseFloat(d.rr.ratio)>=2?C.green:C.gold}}>R:R 1:{d.rr.ratio}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ── Journal ────────────────────────────────────────────────────────────
+function Journal({trades,onAdd,onDelete}){
+  const [form,setForm]=useState({symbol:"",dir:"LONG",entry:"",stop:"",target:"",notes:"",result:""});
+  const won=trades.filter(t=>t.result==="WIN").length;
+  const lost=trades.filter(t=>t.result==="LOSS").length;
+  const submit=()=>{
+    if(!form.symbol||!form.entry)return;
+    onAdd({...form,id:Date.now(),time:new Date().toLocaleString()});
+    setForm({symbol:"",dir:"LONG",entry:"",stop:"",target:"",notes:"",result:""});
+  };
+  const inp=(k,ph)=>(
+    <input value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))}
+      style={{fontFamily:"monospace",fontSize:11,padding:"6px 10px",borderRadius:4,width:"100%",
+        border:`1px solid ${C.border2}`,background:C.panel2,color:C.white,outline:"none"}}/>
+  );
+  return(
+    <div style={{padding:16}}>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:10,marginBottom:16}}>
+        {[{l:"TRADES",v:trades.length,c:C.accent},{l:"WINS",v:won,c:C.green},
+          {l:"LOSSES",v:lost,c:C.red},{l:"WIN RATE",v:trades.length?`${Math.round(won/trades.length*100)}%`:"—",c:C.gold}
+        ].map((x,i)=>(
+          <div key={i} style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 14px"}}>
+            <div style={{fontSize:8,color:C.dim,letterSpacing:"0.12em",marginBottom:3}}>{x.l}</div>
+            <div style={{fontFamily:"'Orbitron',monospace",fontSize:20,fontWeight:700,color:x.c}}>{x.v}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:8,padding:14,marginBottom:16}}>
+        <div style={{fontSize:9,color:C.accent,letterSpacing:"0.14em",fontWeight:700,marginBottom:12}}>+ LOG TRADE</div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 90px 1fr 1fr 1fr",gap:8,marginBottom:8}}>
+          {inp("symbol","SYMBOL")}
+          <select value={form.dir} onChange={e=>setForm(f=>({...f,dir:e.target.value}))}
+            style={{fontFamily:"monospace",fontSize:11,padding:"6px 8px",borderRadius:4,
+              border:`1px solid ${C.border2}`,background:C.panel2,color:C.white,outline:"none"}}>
+            <option>LONG</option><option>SHORT</option>
+          </select>
+          {inp("entry","ENTRY $")}{inp("stop","STOP $")}{inp("target","TARGET $")}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"2fr 1fr 80px",gap:8}}>
+          {inp("notes","Notes...")}
+          <select value={form.result} onChange={e=>setForm(f=>({...f,result:e.target.value}))}
+            style={{fontFamily:"monospace",fontSize:11,padding:"6px 8px",borderRadius:4,
+              border:`1px solid ${C.border2}`,background:C.panel2,color:C.white,outline:"none"}}>
+            <option value="">OPEN</option><option value="WIN">WIN</option><option value="LOSS">LOSS</option>
+          </select>
+          <button onClick={submit} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,
+            borderRadius:4,border:`1px solid ${C.green}`,background:`${C.green}18`,color:C.green,cursor:"pointer"}}>SAVE</button>
+        </div>
+      </div>
+      {trades.length===0
+        ?<div style={{textAlign:"center",color:C.dim,padding:40,fontFamily:"monospace",fontSize:12}}>No trades yet</div>
+        :<div style={{display:"flex",flexDirection:"column",gap:6}}>
+          {trades.map(t=>{
+            const col=t.dir==="LONG"?C.green:C.red;
+            const rc=t.result==="WIN"?C.green:t.result==="LOSS"?C.red:C.gold;
+            return(
+              <div key={t.id} style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:6,
+                padding:"10px 14px",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+                <span style={{fontFamily:"monospace",fontWeight:700,fontSize:12,color:C.white,minWidth:50}}>{t.symbol}</span>
+                <span style={{fontFamily:"monospace",fontSize:10,color:col,fontWeight:700}}>{t.dir}</span>
+                <span style={{fontFamily:"monospace",fontSize:10,color:C.text}}>E:${t.entry||"—"}</span>
+                <span style={{fontFamily:"monospace",fontSize:10,color:C.red}}>SL:${t.stop||"—"}</span>
+                <span style={{fontFamily:"monospace",fontSize:10,color:C.green}}>TP:${t.target||"—"}</span>
+                <span style={{fontSize:10,color:C.dim,flex:1}}>{t.notes}</span>
+                <span style={{fontFamily:"monospace",fontSize:10,fontWeight:700,color:rc,
+                  padding:"2px 8px",border:`1px solid ${rc}`,borderRadius:3,background:`${rc}15`}}>{t.result||"OPEN"}</span>
+                <button onClick={()=>onDelete(t.id)} style={{background:"transparent",border:"none",color:C.dim,cursor:"pointer",fontSize:16}}>×</button>
+              </div>
+            );
+          })}
+        </div>
+      }
+    </div>
+  );
+}
+
+// ── Settings ───────────────────────────────────────────────────────────
+
+function TestConnection({apiKey}){
+  const [status,setStatus]=useState(null);
+  const [loading,setLoading]=useState(false);
+  const test=async()=>{
+    if(!apiKey){setStatus({ok:false,msg:"No API key entered"});return;}
+    setLoading(true);setStatus(null);
+    try{
+      // Test free-tier endpoint
+      const res=await fetch(`https://api.polygon.io/v2/aggs/ticker/AAPL/prev?adjusted=true&apiKey=${apiKey}`);
+      const data=await res.json();
+      if(data.status==="ERROR")throw new Error(data.error);
+      if(data.results?.length){
+        // Also test snapshot
+        try{
+          const res2=await fetch(`https://api.polygon.io/v2/snapshot/locale/us/markets/stocks/tickers?tickers=AAPL&apiKey=${apiKey}`);
+          const d2=await res2.json();
+          if(d2.tickers?.length){
+            setStatus({ok:true,msg:`✅ Connected! Real-time snapshot available. AAPL: $${d2.tickers[0].day?.c?.toFixed(2)||"—"}`,tier:"paid"});
+          } else {
+            setStatus({ok:true,msg:`✅ Connected (free tier). Prev-day data only. AAPL close: $${data.results[0].c?.toFixed(2)}`,tier:"free"});
+          }
+        }catch{
+          setStatus({ok:true,msg:`✅ Connected (free tier). AAPL prev close: $${data.results[0].c?.toFixed(2)}`,tier:"free"});
+        }
+      } else {
+        throw new Error("No results returned");
+      }
+    }catch(e){
+      setStatus({ok:false,msg:`❌ ${e.message}`});
+    }
+    setLoading(false);
+  };
+  return(
+    <div style={{marginTop:12}}>
+      <button onClick={test} disabled={loading} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,
+        padding:"6px 14px",borderRadius:4,cursor:"pointer",
+        border:`1px solid ${C.gold}`,background:`${C.gold}18`,color:C.gold}}>
+        {loading?"TESTING…":"🔌 TEST CONNECTION"}
+      </button>
+      {status&&(
+        <div style={{marginTop:8,padding:"8px 12px",borderRadius:4,fontSize:10,
+          border:`1px solid ${status.ok?C.green:C.red}`,
+          background:status.ok?`${C.green}0a`:`${C.red}0a`,
+          color:status.ok?C.green:C.red,fontFamily:"monospace"}}>
+          {status.msg}
+          {status.tier==="free"&&<div style={{color:C.gold,marginTop:4}}>
+            Free tier gives previous-day OHLC — good for ORB levels. Upgrade at polygon.io for real-time.
+          </div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Settings({apiKey,setApiKey,notifOn,setNotifOn,watchlist,setWatchlist,apiStatus}){
+  const [draft,setDraft]=useState(apiKey);
+  const [newTick,setNewTick]=useState("");
+  const add=()=>{const t=newTick.toUpperCase().trim();if(t&&!watchlist.includes(t)){setWatchlist(w=>[...w,t]);setNewTick("");}};
+  const toggleNotif=async()=>{if(!notifOn){const ok=await requestNotify();if(ok)setNotifOn(true);}else setNotifOn(false);};
+  return(
+    <div style={{padding:16,display:"flex",flexDirection:"column",gap:14}}>
+      <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:8,padding:16}}>
+        <div style={{fontSize:9,color:C.accent,letterSpacing:"0.14em",fontWeight:700,marginBottom:10}}>POLYGON.IO API KEY</div>
+        <div style={{display:"flex",gap:8,marginBottom:8}}>
+          <input value={draft} onChange={e=>setDraft(e.target.value)} placeholder="Paste your API key..." type="password"
+            style={{flex:1,fontFamily:"monospace",fontSize:11,padding:"8px 12px",borderRadius:4,
+              border:`1px solid ${C.border2}`,background:C.panel2,color:C.white,outline:"none"}}/>
+          <button onClick={()=>setApiKey(draft.trim())} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,
+            padding:"8px 16px",borderRadius:4,border:`1px solid ${C.accent}`,background:`${C.accent}18`,color:C.accent,cursor:"pointer"}}>CONNECT</button>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:8}}>
+          <div style={{width:7,height:7,borderRadius:"50%",
+            background:apiStatus==="live"?C.green:apiStatus==="error"?C.red:C.dim}}/>
+          <span style={{fontFamily:"monospace",fontSize:10,
+            color:apiStatus==="live"?C.green:apiStatus==="error"?C.red:C.dim}}>
+            {apiStatus==="live"?"LIVE DATA CONNECTED":apiStatus==="error"?"CONNECTION ERROR":"DEMO MODE — no API key"}
+          </span>
+        </div>
+        <div style={{marginTop:8,fontSize:10,color:C.dim,lineHeight:1.6}}>
+          Free key at <strong style={{color:C.accent}}>polygon.io</strong> → Account → API Keys. Refreshes every 30s.<br/>
+          <span style={{color:C.gold}}>Free tier</span> = previous day data. <span style={{color:C.green}}>Paid tier (Starter+)</span> = real-time snapshot.
+        </div>
+        <TestConnection apiKey={draft}/>
+      </div>
+      <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:8,padding:16}}>
+        <div style={{fontSize:9,color:C.accent,letterSpacing:"0.14em",fontWeight:700,marginBottom:10}}>NOTIFICATIONS</div>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div>
+            <div style={{fontSize:11,color:C.text,marginBottom:3}}>Push alert on new ORB retest signal</div>
+            <div style={{fontSize:10,color:C.dim}}>
+              {Notification.permission==="denied"?"Blocked — enable in browser settings":
+               Notification.permission==="granted"?"Permission granted ✓":"Click to enable"}
+            </div>
+          </div>
+          <button onClick={toggleNotif} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,
+            padding:"7px 16px",borderRadius:4,cursor:"pointer",
+            border:`1px solid ${notifOn?C.green:C.border}`,
+            background:notifOn?`${C.green}18`:"transparent",color:notifOn?C.green:C.dim}}>
+            {notifOn?"🔔 ON":"🔕 OFF"}
+          </button>
+        </div>
+      </div>
+      <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:8,padding:16}}>
+        <div style={{fontSize:9,color:C.accent,letterSpacing:"0.14em",fontWeight:700,marginBottom:10}}>WATCHLIST EDITOR</div>
+        <div style={{display:"flex",gap:8,marginBottom:12}}>
+          <input value={newTick} onChange={e=>setNewTick(e.target.value.toUpperCase())}
+            onKeyDown={e=>e.key==="Enter"&&add()} placeholder="Add ticker (e.g. MSTR)..."
+            style={{flex:1,fontFamily:"monospace",fontSize:11,padding:"7px 12px",borderRadius:4,
+              border:`1px solid ${C.border2}`,background:C.panel2,color:C.white,outline:"none"}}/>
+          <button onClick={add} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,
+            padding:"7px 14px",borderRadius:4,border:`1px solid ${C.green}`,background:`${C.green}18`,color:C.green,cursor:"pointer"}}>ADD</button>
+        </div>
+        <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+          {watchlist.map(t=>(
+            <div key={t} style={{display:"flex",alignItems:"center",gap:4,
+              background:C.panel2,border:`1px solid ${C.border2}`,borderRadius:4,padding:"4px 10px"}}>
+              <span style={{fontFamily:"monospace",fontSize:11,fontWeight:700,color:C.white}}>{t}</span>
+              <button onClick={()=>setWatchlist(w=>w.filter(x=>x!==t))}
+                style={{background:"transparent",border:"none",color:C.dim,cursor:"pointer",fontSize:14}}>×</button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ───────────────────────────────────────────────────────────
+function App(){
+  const [tab,setTab]=useState("SCANNER");
+  const [view,setView]=useState("TABLE");
+  const [filter,setFilter]=useState("ALL");
+  const [win,setWin]=useState(5);
+  const [sound,setSound]=useState(true);
+  const [notifOn,setNotifOn]=useState(false);
+  const [apiKey,setApiKey]=useState(()=>store.get("orb_key")||"");
+  const [apiStatus,setApiStatus]=useState("demo");
+  const [watchlist,setWatchlist]=useState(()=>store.get("orb_wl")||DEFAULT_WL);
+  const [allData,setAllData]=useState({5:[],15:[],30:[]});
+  const [cd,setCd]=useState(REFRESH_MS/1000);
+  const [lastUp,setLastUp]=useState(null);
+  const [alertLog,setAlertLog]=useState([]);
+  const [selected,setSelected]=useState(null);
+  const [trades,setTrades]=useState(()=>store.get("orb_journal")||[]);
+  const prev=useRef({}),slot=useRef(0),cdRef=useRef(REFRESH_MS/1000);
+
+  useEffect(()=>{store.set("orb_key",apiKey);},[apiKey]);
+  useEffect(()=>{store.set("orb_wl",watchlist);},[watchlist]);
+  useEffect(()=>{store.set("orb_journal",trades);},[trades]);
+
+  const allStocks=[...new Set([...watchlist,...NDX_BASE])];
+  const addTrade=useCallback(t=>setTrades(p=>[t,...p]),[]);
+  const delTrade=useCallback(id=>setTrades(p=>p.filter(t=>t.id!==id)),[]);
+  const logFromSignal=useCallback(d=>{
+    addTrade({id:Date.now(),symbol:d.symbol,dir:d.signalType,entry:d.current,
+      stop:d.rr?.stop||"",target:d.rr?.target||"",notes:d.signal,result:"",time:new Date().toLocaleString()});
+    setTab("JOURNAL");setSelected(null);
+  },[addTrade]);
+
+  const sortFn=arr=>[...arr].sort((a,b)=>{
+    const o={LONG:0,SHORT:1,WATCH:2,NONE:3};
+    return (o[a.signalType]??3)-(o[b.signalType]??3);
+  });
+
+  const refresh=useCallback(async()=>{
+    slot.current++;
+    const nd={};
+    if(apiKey){
+      try{
+        const result=await fetchPolygon(allStocks,apiKey);
+        const raw=result.tickers;
+        if(!raw.length)throw new Error("no data");
+        setApiStatus(result.source==="prev"?"prev":"live");
+        for(const w of WINDOWS)nd[w]=sortFn(raw.map(t=>({...polyToRec(t,w,watchlist),_w:w})));
+      }catch(e){
+        setApiStatus("error:"+e.message.slice(0,40));
+        for(const w of WINDOWS)nd[w]=sortFn(allStocks.map(s=>({...genDemo(s,w,slot.current,watchlist),_w:w})));
+      }
+    }else{
+      setApiStatus("demo");
+      for(const w of WINDOWS)nd[w]=sortFn(allStocks.map(s=>({...genDemo(s,w,slot.current,watchlist),_w:w})));
+    }
+    Object.values(nd).flat().forEach(d=>{
+      const k=`${d.symbol}_${d._w}`,p=prev.current[k];
+      if(d.signalType&&d.signalType!=="NONE"&&d.signalType!==p){
+        if(sound)beep(d.signalType);
+        if(notifOn)pushNotify(`${d.symbol} — ${d.signal}`,`$${d.current} | R:R ${d.rr?`1:${d.rr.ratio}`:"—"}`);
+        setAlertLog(l=>[{...d,time:new Date().toLocaleTimeString()},...l].slice(0,14));
+      }
+      prev.current[k]=d.signalType;
+    });
+    setAllData(nd);setLastUp(new Date());
+    cdRef.current=REFRESH_MS/1000;setCd(REFRESH_MS/1000);
+  },[apiKey,allStocks,watchlist,sound,notifOn]);
+
+  useEffect(()=>{refresh();},[win,watchlist,apiKey]);
+  useEffect(()=>{const iv=setInterval(refresh,REFRESH_MS);return()=>clearInterval(iv);},[refresh]);
+  useEffect(()=>{const t=setInterval(()=>{cdRef.current=Math.max(0,cdRef.current-1);setCd(cdRef.current);},1000);return()=>clearInterval(t);},[]);
+
+  const data=allData[win]||[];
+  const filtered=filter==="ALL"?data:data.filter(d=>d.signalType===filter);
+  const counts={ALL:data.length,LONG:data.filter(d=>d.signalType==="LONG").length,
+    SHORT:data.filter(d=>d.signalType==="SHORT").length,WATCH:data.filter(d=>d.signalType==="WATCH").length};
+  const top5=data.filter(d=>d.signalType==="LONG"||d.signalType==="SHORT").slice(0,5);
+
+  const mkBtn=(label,val,cur,col,fn)=>(
+    <button onClick={fn} style={{fontFamily:"monospace",fontSize:10,fontWeight:700,letterSpacing:"0.07em",
+      padding:"4px 12px",borderRadius:4,cursor:"pointer",
+      border:`1px solid ${val===cur?col:C.border}`,
+      background:val===cur?`${col}18`:"transparent",color:val===cur?col:C.dim}}>{label}</button>
+  );
+
+  return(
+    <div style={{background:C.bg,minHeight:"100vh",fontFamily:"'IBM Plex Sans',sans-serif",color:C.text}}>
+      {/* Header */}
+      <div style={{padding:"12px 18px",borderBottom:`1px solid ${C.border}`,
+        background:"linear-gradient(180deg,rgba(0,200,240,0.05) 0%,transparent 100%)",
+        display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
+        <div>
+          <div style={{display:"flex",alignItems:"baseline",gap:8}}>
+            <span style={{fontFamily:"'Orbitron',monospace",fontSize:15,fontWeight:900,
+              color:C.accent,letterSpacing:"0.14em",textShadow:`0 0 20px ${C.accent}88`}}>ORB REBOUND</span>
+            <span style={{fontFamily:"'Orbitron',monospace",fontSize:8,color:C.dim,letterSpacing:"0.2em"}}>SCANNER</span>
+          </div>
+          <div style={{fontSize:9,color:C.dim,marginTop:2,display:"flex",alignItems:"center",gap:6}}>
+            <span>{allStocks.length} STOCKS</span><span>·</span>
+            <span style={{color:apiStatus==="live"?C.green:apiStatus==="prev"?C.gold:apiStatus.startsWith("error")?C.red:C.dim}}>
+              {apiStatus==="live"?"● LIVE":apiStatus==="prev"?"● PREV DAY":apiStatus.startsWith("error")?"● "+apiStatus.slice(6,30):"○ DEMO"}
+            </span>
+          </div>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <div style={{display:"flex",gap:3,background:C.panel,border:`1px solid ${C.border}`,borderRadius:6,padding:3}}>
+            {["SCANNER","JOURNAL","SETTINGS"].map(t=>(
+              <button key={t} onClick={()=>setTab(t)} style={{fontFamily:"monospace",fontSize:9,fontWeight:700,
+                padding:"4px 12px",borderRadius:4,cursor:"pointer",border:"none",letterSpacing:"0.08em",
+                background:tab===t?C.accent:"transparent",color:tab===t?C.bg:C.dim}}>{t}</button>
+            ))}
+          </div>
+          {tab==="SCANNER"&&<>
+            <button onClick={()=>setSound(s=>!s)} style={{fontFamily:"monospace",fontSize:9,fontWeight:700,
+              padding:"4px 10px",borderRadius:4,border:`1px solid ${sound?C.green:C.border}`,
+              background:sound?`${C.green}0f`:"transparent",color:sound?C.green:C.dim,cursor:"pointer"}}>
+              {sound?"🔊":"🔇"}
+            </button>
+            <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:1}}>
+              <Ring s={cd} total={REFRESH_MS/1000}/>
+              <span style={{fontFamily:"monospace",fontSize:7,color:C.dim}}>{lastUp?lastUp.toLocaleTimeString():"--"}</span>
+            </div>
+          </>}
+        </div>
+      </div>
+
+      {tab==="SCANNER"&&<>
+        {/* Controls */}
+        <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",
+          padding:"8px 14px",borderBottom:`1px solid ${C.border}`,background:C.panel}}>
+          <span style={{fontSize:8,color:C.dim,letterSpacing:"0.12em"}}>WINDOW</span>
+          {WINDOWS.map(w=>mkBtn(`${w}m`,w,win,C.accent,()=>setWin(w)))}
+          <div style={{width:1,height:16,background:C.border,margin:"0 2px"}}/>
+          {mkBtn("ALL","ALL",filter,C.accent,()=>setFilter("ALL"))}
+          {mkBtn(`LONG (${counts.LONG})`,"LONG",filter,C.green,()=>setFilter("LONG"))}
+          {mkBtn(`SHORT (${counts.SHORT})`,"SHORT",filter,C.red,()=>setFilter("SHORT"))}
+          {mkBtn(`WATCH (${counts.WATCH})`,"WATCH",filter,C.gold,()=>setFilter("WATCH"))}
+          <div style={{width:1,height:16,background:C.border,margin:"0 2px"}}/>
+          {mkBtn("≡ TABLE","TABLE",view,C.accent,()=>setView("TABLE"))}
+          {mkBtn("⊞ CARDS","CARDS",view,C.accent,()=>setView("CARDS"))}
+          {mkBtn("▦ HEAT","HEAT",view,C.accent,()=>setView("HEAT"))}
+          {mkBtn("⋮⋮ MULTI-TF","MULTI",view,C.accent,()=>setView("MULTI"))}
+        </div>
+
+        {/* Stats */}
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",borderBottom:`1px solid ${C.border}`,background:C.panel}}>
+          {[{l:"SCANNING",v:counts.ALL,c:C.accent},{l:"LONG RETESTS",v:counts.LONG,c:C.green},
+            {l:"SHORT RETESTS",v:counts.SHORT,c:C.red},{l:"APPROACHING",v:counts.WATCH,c:C.gold}
+          ].map((x,i)=>(
+            <div key={i} style={{padding:"8px 16px",borderRight:i<3?`1px solid ${C.border}`:"none"}}>
+              <div style={{fontSize:8,letterSpacing:"0.12em",color:C.dim,marginBottom:2}}>{x.l}</div>
+              <div style={{fontFamily:"'Orbitron',monospace",fontSize:19,fontWeight:700,color:x.c}}>{x.v}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Alerts */}
+        {alertLog.length>0&&(
+          <div style={{padding:"6px 14px",borderBottom:`1px solid ${C.border}`,
+            background:"rgba(0,200,240,0.02)",display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+            <span style={{fontSize:8,color:C.dim,letterSpacing:"0.12em",flexShrink:0}}>ALERTS</span>
+            {alertLog.map((a,i)=>{
+              const col=a.signalType==="LONG"?C.green:a.signalType==="SHORT"?C.red:C.gold;
+              return <span key={i} style={{fontFamily:"monospace",fontSize:8,padding:"2px 8px",
+                borderRadius:3,border:`1px solid ${col}`,color:col,background:"rgba(0,0,0,0.3)",
+                animation:i===0?"fadein 0.3s ease":"none"}}>
+                {a.symbol} · {a.signal} · ${a.current} · {a.time}
+              </span>;
+            })}
+          </div>
+        )}
+
+        {/* Top 5 */}
+        {top5.length>0&&(
+          <div style={{borderBottom:`1px solid ${C.border}`,background:C.panel}}>
+            <div style={{padding:"6px 14px 4px",fontSize:8,color:C.accent,letterSpacing:"0.14em",fontWeight:700}}>★ TOP SIGNALS</div>
+            <div style={{display:"flex",gap:8,padding:"0 14px 10px",overflowX:"auto"}}>
+              {top5.map(d=>{
+                const col=d.signalType==="LONG"?C.green:C.red;
+                const chg=parseFloat(d.chg);
+                return(
+                  <div key={d.symbol} onClick={()=>setSelected(d)} style={{flexShrink:0,background:C.panel2,
+                    border:`1px solid ${col}44`,borderRadius:6,padding:"8px 12px",cursor:"pointer",minWidth:130,
+                    boxShadow:`0 0 14px ${col}0f`}}>
+                    <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
+                      <span style={{fontFamily:"monospace",fontWeight:700,fontSize:12,color:C.white}}>{d.symbol}</span>
+                      <StrBar s={d.strength}/>
+                    </div>
+                    <div style={{fontFamily:"monospace",fontSize:10,color:C.white,marginBottom:4}}>
+                      ${d.current} <span style={{color:chg>=0?C.green:C.red}}>{chg>=0?"+":""}{d.chg}%</span>
+                    </div>
+                    <Badge type={d.signalType} label={d.signal}/>
+                    {d.rr&&<div style={{fontFamily:"monospace",fontSize:8,marginTop:3,
+                      color:parseFloat(d.rr.ratio)>=2?C.green:C.gold}}>R:R 1:{d.rr.ratio}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* TABLE */}
+        {view==="TABLE"&&<>
+          <div style={{display:"grid",
+            gridTemplateColumns:"20px 66px 88px 68px 68px 72px 50px 160px 44px 44px 50px",
+            gap:6,padding:"5px 14px",background:C.panel,borderBottom:`1px solid ${C.border}`}}>
+            {["#","SYMBOL","CHART","ORB L","ORB H","PRICE","CHG%","SIGNAL","STR","R:R","VOL"].map((h,i)=>(
+              <span key={i} style={{fontSize:8,fontWeight:700,letterSpacing:"0.1em",color:C.dim}}>{h}</span>
+            ))}
+          </div>
+          <div>
+            {filtered.map((d,i)=>{
+              const active=d.signalType==="LONG"||d.signalType==="SHORT";
+              const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.dim;
+              const chg=parseFloat(d.chg);
+              return(
+                <div key={d.symbol+win} onClick={()=>setSelected(d)} style={{
+                  display:"grid",
+                  gridTemplateColumns:"20px 66px 88px 68px 68px 72px 50px 160px 44px 44px 50px",
+                  alignItems:"center",gap:6,padding:"7px 14px",
+                  borderBottom:`1px solid ${C.border}`,
+                  borderLeft:`2px solid ${active?col:"transparent"}`,
+                  background:active?"rgba(255,255,255,0.01)":"transparent",cursor:"pointer"}}>
+                  <span style={{color:C.dim,fontSize:9}}>{i+1}</span>
+                  <div style={{display:"flex",alignItems:"center",gap:4}}>
+                    <span style={{fontFamily:"monospace",fontWeight:700,fontSize:11,color:C.white}}>{d.symbol}</span>
+                    {d.isWL&&<span style={{fontSize:6,color:C.accent,border:`1px solid ${C.accent}44`,padding:"0 2px",borderRadius:2}}>WL</span>}
+                  </div>
+                  <Spark d={d}/>
+                  <span style={{fontFamily:"monospace",fontSize:9,color:C.dim}}>${d.orbLow}</span>
+                  <span style={{fontFamily:"monospace",fontSize:9,color:C.dim}}>${d.orbHigh}</span>
+                  <span style={{fontFamily:"monospace",fontSize:11,color:C.white,fontWeight:600}}>${d.current}</span>
+                  <span style={{fontFamily:"monospace",fontSize:9,color:chg>=0?C.green:C.red}}>{chg>=0?"+":""}{d.chg}%</span>
+                  <div>{d.signalType&&d.signalType!=="NONE"?<Badge type={d.signalType} label={d.signal}/>:<span style={{color:C.dim,fontSize:9}}>—</span>}</div>
+                  <StrBar s={d.strength}/>
+                  <RRTag rr={d.rr}/>
+                  <span style={{fontFamily:"monospace",fontSize:8,color:C.dim}}>{(d.vol/1e6).toFixed(1)}M</span>
+                </div>
+              );
+            })}
+          </div>
+        </>}
+
+        {/* CARDS */}
+        {view==="CARDS"&&(
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(190px,1fr))",gap:10,padding:14}}>
+            {filtered.map(d=>{
+              const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.border;
+              const chg=parseFloat(d.chg);
+              return(
+                <div key={d.symbol+win} onClick={()=>setSelected(d)} style={{background:C.panel,
+                  border:`1px solid ${col}44`,borderRadius:8,padding:12,cursor:"pointer",
+                  boxShadow:d.signalType&&d.signalType!=="NONE"?`0 0 16px ${col}10`:"none"}}>
+                  <div style={{display:"flex",justifyContent:"space-between",marginBottom:6}}>
+                    <div>
+                      <div style={{display:"flex",alignItems:"center",gap:5}}>
+                        <span style={{fontFamily:"monospace",fontWeight:700,fontSize:13,color:C.white}}>{d.symbol}</span>
+                        {d.isWL&&<span style={{fontSize:6,color:C.accent,border:`1px solid ${C.accent}44`,padding:"0 2px",borderRadius:2}}>WL</span>}
+                      </div>
+                      <span style={{fontFamily:"monospace",fontSize:9,color:C.dim}}>${d.orbLow}–${d.orbHigh}</span>
+                    </div>
+                    <div style={{textAlign:"right"}}>
+                      <div style={{fontFamily:"monospace",fontSize:13,color:C.white,fontWeight:700}}>${d.current}</div>
+                      <div style={{fontFamily:"monospace",fontSize:9,color:chg>=0?C.green:C.red}}>{chg>=0?"+":""}{d.chg}%</div>
+                    </div>
+                  </div>
+                  <Spark d={d} W={162} H={34}/>
+                  <div style={{marginTop:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                    {d.signalType&&d.signalType!=="NONE"?<Badge type={d.signalType} label={d.signal}/>:<span style={{color:C.dim,fontSize:9}}>NO SIGNAL</span>}
+                    <div style={{display:"flex",gap:8,alignItems:"center"}}><StrBar s={d.strength}/><RRTag rr={d.rr}/></div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* HEAT */}
+        {view==="HEAT"&&(
+          <div style={{padding:14}}>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(88px,1fr))",gap:5}}>
+              {filtered.map(d=>{
+                const col=d.signalType==="LONG"?C.green:d.signalType==="SHORT"?C.red:d.signalType==="WATCH"?C.gold:C.dim;
+                const chg=parseFloat(d.chg);
+                return(
+                  <div key={d.symbol+win} onClick={()=>setSelected(d)} style={{
+                    background:d.signalType&&d.signalType!=="NONE"?`${col}14`:"transparent",
+                    border:`1px solid ${col}40`,borderRadius:6,padding:"9px 6px",cursor:"pointer",textAlign:"center"}}>
+                    <div style={{fontFamily:"monospace",fontWeight:700,fontSize:10,color:C.white,marginBottom:2}}>{d.symbol}</div>
+                    <div style={{fontFamily:"monospace",fontSize:9,color:chg>=0?C.green:C.red,marginBottom:4}}>{chg>=0?"+":""}{d.chg}%</div>
+                    <div style={{width:7,height:7,borderRadius:"50%",background:col,margin:"0 auto",
+                      boxShadow:d.signalType&&d.signalType!=="NONE"?`0 0 8px ${col}`:"none"}}/>
+                    {d.rr&&<div style={{fontFamily:"monospace",fontSize:7,color:col,marginTop:3}}>1:{d.rr.ratio}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* MULTI-TF */}
+        {view==="MULTI"&&(
+          <div>
+            <div style={{display:"grid",gridTemplateColumns:"70px repeat(3,1fr)",
+              borderBottom:`1px solid ${C.border}`,background:C.panel}}>
+              <div style={{padding:"7px 14px",borderRight:`1px solid ${C.border}`}}/>
+              {WINDOWS.map(w=>(
+                <div key={w} style={{padding:"7px 12px",borderRight:`1px solid ${C.border}`,
+                  fontSize:8,fontWeight:700,letterSpacing:"0.12em",color:C.accent}}>{w}m ORB</div>
+              ))}
+            </div>
+            {allStocks.map(sym=><MultiTFRow key={sym} symbol={sym} allData={allData} onClick={setSelected}/>)}
+          </div>
+        )}
+
+        {/* Legend */}
+        <div style={{margin:14,padding:"10px 14px",background:C.panel,
+          border:`1px solid ${C.border}`,borderRadius:6,
+          display:"grid",gridTemplateColumns:"1fr 1fr",gap:"5px 24px",fontSize:9,color:C.dim}}>
+          <div><span style={{color:C.green,fontWeight:700}}>▲ LONG</span> — Broke above ORB high → pulled back → retesting from above</div>
+          <div><span style={{color:C.red,fontWeight:700}}>▼ SHORT</span> — Broke below ORB low → bounced → retesting from below</div>
+          <div><span style={{color:C.gold,fontWeight:700}}>◆ WATCH</span> — Approaching retest, not confirmed yet</div>
+          <div><span style={{color:apiStatus==="live"?C.green:apiStatus==="prev"?C.gold:apiStatus.startsWith("error")?C.red:C.dim}}>
+  {apiStatus==="live"?"● LIVE — snapshot data":apiStatus==="prev"?"● PREV DAY — free tier (upgrade for real-time)":apiStatus.startsWith("error")?"● ERR: "+apiStatus.slice(6):"○ DEMO — add API key in Settings"}
+</span></div>
+        </div>
+      </>}
+
+      {tab==="JOURNAL"&&<Journal trades={trades} onAdd={addTrade} onDelete={delTrade}/>}
+      {tab==="SETTINGS"&&<Settings apiKey={apiKey} setApiKey={setApiKey} notifOn={notifOn}
+        setNotifOn={setNotifOn} watchlist={watchlist} setWatchlist={setWatchlist} apiStatus={apiStatus}/>}
+
+      {selected&&<Modal d={selected} onClose={()=>setSelected(null)} onLog={logFromSignal}/>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+
+<script>
+if("serviceWorker" in navigator){
+  window.addEventListener("load",()=>navigator.serviceWorker.register("/sw.js").catch(()=>{}));
+}
+</script>
+</body>
+</html>

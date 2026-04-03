@@ -1,0 +1,14 @@
+{
+  "name": "ORB Rebound Scanner",
+  "short_name": "ORB Scanner",
+  "description": "Nasdaq 100 ORB retest scanner with live Polygon.io data",
+  "theme_color": "#04070e",
+  "background_color": "#04070e",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {"src":"/icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},
+    {"src":"/icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}
+  ]
+}
